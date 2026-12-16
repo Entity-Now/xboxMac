@@ -1188,7 +1188,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline, ext_panel_pipeline;
 // The counter's rows: 0 the frame rate and time,
 // 1 the Mac's CPU and the program's memory, 2 and 3 the pipeline queue while pipelines are being made, with a bar under
 // them. 32 glyphs a row; a glyph's top bit marks it dim (labels, units), the next one marks it on a chip of its own
@@ -1417,6 +1417,11 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
     "    return float4(plane.read(at).rgb, 1);\n"
+    "}\n"
+    "fragment float4 ext_panel_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    float2 uv = v.uv / max(h.rect.zw, float2(1.0));\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    return plane.sample(s, uv);\n"
     "}\n";
 
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
@@ -1738,6 +1743,13 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;
     panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [library newFunctionWithName:@"ext_panel_fragment"];
+    d.colorAttachments[0].blendingEnabled = YES;
+    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    ext_panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
 }
 
@@ -2348,8 +2360,9 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
         }
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
         u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
-        [encoder setRenderPipelineState:panel_pipeline];
+        [encoder setRenderPipelineState:(place == 3 && ext_panel_pipeline) ? ext_panel_pipeline : panel_pipeline];
         [encoder setVertexBytes:&u length:sizeof u atIndex:0];
+        if (place == 3) [encoder setFragmentBytes:&u length:sizeof u atIndex:0];
         [encoder setFragmentTexture:t atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     }
