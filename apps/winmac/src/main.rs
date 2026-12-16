@@ -28,6 +28,11 @@ mod translate;
 mod title_fixes;
 
 #[cfg(windows)]
+#[used]
+#[unsafe(link_section = ".drectve")]
+static WINMAC_EXTERNAL_OVERLAY_EXPORT: [u8; 40] = *b" /EXPORT:winmac_external_overlay_submit ";
+
+#[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "system" fn winmac_external_overlay_submit(
     win_w: u32,
