@@ -551,7 +551,7 @@ pub(crate) mod mac {
 
     /// Whether a present has anything to ask [`changes`] for.
     pub(crate) fn wanted() -> bool {
-        super::shown() || SENT.load(Ordering::Acquire)
+        super::shown() || SENT.load(Ordering::Acquire) || super::external::wanted()
     }
 
     /// What changed at each place since the bridge was last told, for a
@@ -604,5 +604,103 @@ pub(crate) mod mac {
         }
         SENT.store(any, Ordering::Release);
         out
+    }
+}
+
+/// External BGRA8 overlay submitted by loaded `.dll`/`.asi` plugins (slot 3).
+pub mod external {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    struct State {
+        seq: u64,
+        sent_seq: u64,
+        win_w: u32,
+        win_h: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        pixels: Vec<u8>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        seq: 0,
+        sent_seq: 0,
+        win_w: 0,
+        win_h: 0,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        pixels: Vec::new(),
+    });
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn wanted() -> bool {
+        ACTIVE.load(Ordering::Acquire)
+    }
+
+    /// Submit a top-down 32-bit premultiplied BGRA overlay sub-rect, or clear when `pixels` is null or empty.
+    pub unsafe fn submit(win_w: u32, win_h: u32, x: i32, y: i32, w: u32, h: u32, pitch: u32, pixels: *const u8) {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if pixels.is_null() || w == 0 || h == 0 || pitch < w * 4 {
+            if !st.pixels.is_empty() || st.w != 0 {
+                st.pixels.clear();
+                st.w = 0;
+                st.h = 0;
+                st.seq = st.seq.wrapping_add(1);
+                ACTIVE.store(true, Ordering::Release);
+            }
+            return;
+        }
+        let row_bytes = w as usize * 4;
+        let total = row_bytes * h as usize;
+        st.pixels.resize(total, 0);
+        for row in 0..h as usize {
+            // SAFETY: caller guarantees `pixels` has `h` rows of `pitch` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pixels.add(row * pitch as usize),
+                    st.pixels.as_mut_ptr().add(row * row_bytes),
+                    row_bytes,
+                );
+            }
+        }
+        st.win_w = win_w;
+        st.win_h = win_h;
+        st.x = x;
+        st.y = y;
+        st.w = w;
+        st.h = h;
+        st.seq = st.seq.wrapping_add(1);
+        ACTIVE.store(true, Ordering::Release);
+    }
+
+    pub(crate) struct ExternalChange {
+        pub(crate) win_w: u32,
+        pub(crate) win_h: u32,
+        pub(crate) x: i32,
+        pub(crate) y: i32,
+        pub(crate) picture: Option<(u32, u32, Vec<u8>)>,
+    }
+
+    pub(crate) fn take_change() -> Option<ExternalChange> {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.seq == st.sent_seq {
+            return None;
+        }
+        st.sent_seq = st.seq;
+        if st.w == 0 || st.h == 0 || st.pixels.is_empty() {
+            ACTIVE.store(false, Ordering::Release);
+            return Some(ExternalChange { win_w: 0, win_h: 0, x: 0, y: 0, picture: None });
+        }
+        Some(ExternalChange {
+            win_w: st.win_w,
+            win_h: st.win_h,
+            x: st.x,
+            y: st.y,
+            picture: Some((st.w, st.h, st.pixels.clone())),
+        })
     }
 }

@@ -2244,9 +2244,9 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
-#define PANELS 3
+#define PANELS 4
 static id<MTLTexture> panel_tex[PANELS];
-static u64 panel_place[PANELS], panel_inset[PANELS];
+static u64 panel_place[PANELS], panel_inset[PANELS], panel_value[PANELS];
 static int panels_shown;
 // WINMAC_METAL_RT_VIEW: the map the structure view traces (K_RT_VIEW), drawn in the top left corner; nil until a view ran.
 static id<MTLTexture> rt_view_tex;
@@ -2270,6 +2270,7 @@ static NTSTATUS panel(void *p)
             panel_tex[a->slot] = t;
             panel_place[a->slot] = a->place;
             panel_inset[a->slot] = a->inset;
+            panel_value[a->slot] = a->value;
             a->ok = 1;
         } else if (a->op == 1 && a->slot < PANELS) {
             if (panel_tex[a->slot]) panels_shown--;
@@ -2323,10 +2324,28 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
         struct fps_hud_uniform u;
         memset(&u, 0, sizeof u);
         u64 place = i < PANELS ? panel_place[i] : 1;
-        u.rect[0] = place == 1 ? inset : floorf((tw - w) * 0.5f);
-        u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : inset;
-        u.rect[2] = w;
-        u.rect[3] = h;
+        if (place == 3 && i < PANELS) {
+            float ox = (float)(int32_t)(panel_inset[i] >> 32);
+            float oy = (float)(int32_t)(panel_inset[i] & 0xffffffffu);
+            float ww = (float)(uint32_t)(panel_value[i] >> 32);
+            float wh = (float)(uint32_t)(panel_value[i] & 0xffffffffu);
+            if (ww > 0.0f && wh > 0.0f) {
+                u.rect[0] = ox * (tw / ww);
+                u.rect[1] = oy * (th / wh);
+                u.rect[2] = w * (tw / ww);
+                u.rect[3] = h * (th / wh);
+            } else {
+                u.rect[0] = 0.0f;
+                u.rect[1] = 0.0f;
+                u.rect[2] = tw;
+                u.rect[3] = th;
+            }
+        } else {
+            u.rect[0] = place == 1 ? inset : floorf((tw - w) * 0.5f);
+            u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : inset;
+            u.rect[2] = w;
+            u.rect[3] = h;
+        }
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
         u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
         [encoder setRenderPipelineState:panel_pipeline];

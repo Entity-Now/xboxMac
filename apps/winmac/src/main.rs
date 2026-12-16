@@ -10,6 +10,8 @@ mod inspect;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).
 #[cfg(windows)]
 mod mips;
+#[cfg(any(windows, test))]
+mod mods;
 #[cfg(windows)]
 mod prebuild;
 mod replay;
@@ -24,6 +26,22 @@ mod tables;
 #[cfg(windows)]
 mod translate;
 mod title_fixes;
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "system" fn winmac_external_overlay_submit(
+    win_w: u32,
+    win_h: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pitch: u32,
+    bgra_pixels: *const u8,
+) {
+    // SAFETY: forwarded from loaded plugin; `overlay::external::submit` validates pointers/dimensions.
+    unsafe { winmac_gpu::overlay::external::submit(win_w, win_h, x, y, w, h, pitch, bgra_pixels) };
+}
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;

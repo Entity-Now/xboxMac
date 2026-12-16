@@ -695,6 +695,25 @@ impl Metal {
             // returns, and the bridge copies them into its texture.
             unsafe { self.bridge.call(Call::Panel, &mut args) };
         }
+        if let Some(ext) = crate::overlay::external::take_change() {
+            let mut args = match &ext.picture {
+                Some((width, height, pixels)) => PanelArgs {
+                    op: 0,
+                    slot: 3,
+                    width: u64::from(*width),
+                    height: u64::from(*height),
+                    pitch: u64::from(*width) * 4,
+                    pixels: pixels.as_ptr() as u64,
+                    place: 3,
+                    inset: ((ext.x as u32 as u64) << 32) | (ext.y as u32 as u64),
+                    value: (u64::from(ext.win_w) << 32) | u64::from(ext.win_h),
+                    ..Default::default()
+                },
+                None => PanelArgs { op: 1, slot: 3, ..Default::default() },
+            };
+            // SAFETY: the entry's struct; the pixels live until the call returns.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
+        }
     }
 
     pub(crate) fn pad_audio(&self, block: &mut crate::dualsense::PadAudio) {
