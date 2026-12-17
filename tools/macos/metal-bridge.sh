@@ -126,6 +126,11 @@ PROBE
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <errno.h>
+#include <limits.h>
+#include <time.h>
 #include <unistd.h>
 #include <dirent.h>
 
@@ -133,7 +138,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 33
+#define ABI 34
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -839,6 +844,8 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
+static CGSize hud_window_points;
+
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer(void)
@@ -849,6 +856,7 @@ static CGSize fit_layer(void)
         if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
         CGSize points = layer.bounds.size;
+        hud_window_points = points;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
         CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
@@ -1130,6 +1138,51 @@ static void install_mouse_monitor_main(void)
     }];
 }
 
+// Leave title-bar dragging and double clicks to the window.
+@interface WinMacTitleView : NSView
+@end
+
+@implementation WinMacTitleView
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+
+- (void)resizeForWindow:(NSNotification *)note
+{
+    NSWindow *window = self.window;
+    if (!window) return;
+    CGFloat left = NSMinX([self convertRect:self.bounds toView:nil]);
+    CGFloat width = MAX(0, window.frame.size.width - left - 16);
+    [self setFrameSize:NSMakeSize(width, self.frame.size.height)];
+}
+@end
+
+// Keep Wine's window title for the Window menu and accessibility. Display it
+// beside the traffic lights, including any subsequent frame statistics.
+static void install_left_title(NSWindow *window)
+{
+    if (!(window.styleMask & NSWindowStyleMaskTitled)) return;
+
+    NSTextField *label = [NSTextField labelWithString:window.title];
+    label.font = [NSFont titleBarFontOfSize:0];
+    label.alignment = NSTextAlignmentLeft;
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    [label bind:NSValueBinding toObject:window withKeyPath:@"title" options:nil];
+    [label sizeToFit];
+
+    NSTitlebarAccessoryViewController *accessory = [NSTitlebarAccessoryViewController new];
+    accessory.layoutAttribute = NSLayoutAttributeLeft;
+    WinMacTitleView *container = [[WinMacTitleView alloc] initWithFrame:NSMakeRect(
+        0, 0, label.frame.size.width + 12, label.frame.size.height)];
+    [label setFrameOrigin:NSMakePoint(6, 0)];
+    label.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin | NSViewMaxYMargin;
+    [container addSubview:label];
+    accessory.view = container;
+    [window addTitlebarAccessoryViewController:accessory];
+    window.titleVisibility = NSWindowTitleHidden;
+    [NSNotificationCenter.defaultCenter addObserver:container selector:@selector(resizeForWindow:)
+        name:NSWindowDidResizeNotification object:window];
+    [container resizeForWindow:nil];
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -1174,6 +1227,8 @@ static NTSTATUS make_layer(void *p)
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
+                NSView *metal = (__bridge NSView *)metal_view;
+                if ([metal isKindOfClass:[NSView class]]) install_left_title(metal.window);
                 install_mouse_monitor_main();
             });
         }
@@ -1491,8 +1546,19 @@ static void fg_note_shown(void)
 // The pipeline queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.
 static _Atomic u64 hud_pipes_left, hud_pipes_done;
 
+// HUD coordinates are half-points, matching the original 2x layout. Use the full drawable
+// for pixel density and only the picture viewport for placement. Keep thin strokes at least one pixel.
+static void fit_fps_hud(struct fps_hud_uniform *hud, float width, float height, float view_w, float view_h)
+{
+    float sx = hud_window_points.width > 0 ? width / hud_window_points.width : 1.0f;
+    float sy = hud_window_points.height > 0 ? height / hud_window_points.height : 1.0f;
+    float minimum = 1.0f / hud->inv_target[2];
+    hud->inv_target[0] = fmaxf(minimum, 0.5f * sx) / view_w;
+    hud->inv_target[1] = fmaxf(minimum, 0.5f * sy) / view_h;
+}
+
 // The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
-static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int fg_armed)
+static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
 {
     static u64 ts[64];
     static int head = 0, count = 0;
@@ -1660,15 +1726,14 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
 
     uint32_t max_len = 1;
     for (int r = 0; r < 4; r++) if (lens[r] > max_len) max_len = lens[r];
-    // Drawable pixels a glyph pixel: 2 (small; 4 suits a Retina window, 3 a 1080p one).
-    // WINMAC_METAL_HUD_SCALE=1 to 6 sets it.
+    // WINMAC_METAL_HUD_SCALE=1 to 6 in half-points per glyph pixel. Default to one point.
     static float sc_env = -1.0f;
     if (sc_env < 0.0f) {
         const char *e = getenv("WINMAC_METAL_HUD_SCALE");
         int v = e ? atoi(e) : 0;
         sc_env = (v >= 1 && v <= 6) ? (float)v : 0.0f;
     }
-    float sc =sc_env > 0.0f ? sc_env : 2.0f;
+    float sc = sc_env > 0.0f ? sc_env : 2.0f;
     float text_w = (float)(max_len * 6u - 1u);
     hud->bar_on = lens[2] > 0 ? 1u : 0u;
     hud->bar_frac = bar_frac;
@@ -1681,8 +1746,6 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     hud->rect[1] = margin;
     hud->rect[2] = box_w;
     hud->rect[3] = box_h;
-    hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
-    hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
     hud->inv_target[2] = sc;
     hud->inv_target[3] = 0.0f;
 
@@ -2672,6 +2735,241 @@ static u64 motion_request(id<MTLTexture> depthTexture, id<MTLTexture> motionText
     return wanted;
 }
 
+// Discord Rich Presence over Discord's local IPC Unix socket (ported from BareMetalVI).
+// Off by default; set WINMAC_DISCORD_RPC=1 to enable.
+// Override application ID with WINMAC_DISCORD_CLIENT_ID if desired.
+static const char *DISCORD_DEFAULT_CLIENT_ID = "1582337420421111902";
+static _Atomic int discord_rpc_running = 0;
+static _Atomic int discord_rpc_stop_flag = 0;
+static pthread_t discord_rpc_tid;
+
+static int discord_write_all(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int discord_read_exact(int fd, void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = recv(fd, p, len, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int discord_write_frame(int fd, uint32_t opcode, const char *payload, size_t len)
+{
+    uint8_t hdr[8];
+    hdr[0] = (uint8_t)(opcode & 0xffu);
+    hdr[1] = (uint8_t)((opcode >> 8) & 0xffu);
+    hdr[2] = (uint8_t)((opcode >> 16) & 0xffu);
+    hdr[3] = (uint8_t)((opcode >> 24) & 0xffu);
+    uint32_t l32 = (uint32_t)len;
+    hdr[4] = (uint8_t)(l32 & 0xffu);
+    hdr[5] = (uint8_t)((l32 >> 8) & 0xffu);
+    hdr[6] = (uint8_t)((l32 >> 16) & 0xffu);
+    hdr[7] = (uint8_t)((l32 >> 24) & 0xffu);
+    if (discord_write_all(fd, hdr, sizeof(hdr)) < 0) return -1;
+    if (len > 0 && discord_write_all(fd, payload, len) < 0) return -1;
+    return 0;
+}
+
+static int discord_read_frame(int fd, uint32_t *op_out, char *buf, size_t cap, size_t *len_out)
+{
+    uint8_t hdr[8];
+    if (discord_read_exact(fd, hdr, sizeof(hdr)) < 0) return -1;
+    uint32_t op = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+    uint32_t len = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
+    if (len > 1024u * 1024u) return -1;
+    size_t keep = len < cap ? len : cap;
+    if (keep > 0 && discord_read_exact(fd, buf, keep) < 0) return -1;
+    size_t rem = len - keep;
+    uint8_t drain[256];
+    while (rem > 0) {
+        size_t chunk = rem < sizeof(drain) ? rem : sizeof(drain);
+        if (discord_read_exact(fd, drain, chunk) < 0) return -1;
+        rem -= chunk;
+    }
+    if (op_out) *op_out = op;
+    if (len_out) *len_out = keep;
+    return 0;
+}
+
+static void discord_escape_json(const char *src, char *dst, size_t cap)
+{
+    size_t o = 0;
+    for (const char *p = src; p && *p && o + 2 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { dst[o++] = '\\'; dst[o++] = (char)c; }
+        else if (c == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; }
+        else if (c == '\r') { dst[o++] = '\\'; dst[o++] = 'r'; }
+        else if (c == '\t') { dst[o++] = '\\'; dst[o++] = 't'; }
+        else if (c < 0x20) { dst[o++] = ' '; }
+        else { dst[o++] = (char)c; }
+    }
+    if (cap > 0) dst[o] = '\0';
+}
+
+static int discord_connect_socket(const char *path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int nosig = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return -1; }
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int discord_connect_and_handshake(const char *client_id)
+{
+    char darwin_tmp[PATH_MAX] = {0};
+    confstr(_CS_DARWIN_USER_TEMP_DIR, darwin_tmp, sizeof(darwin_tmp));
+    const char *dirs[5] = {
+        getenv("XDG_RUNTIME_DIR"),
+        getenv("TMPDIR"),
+        darwin_tmp[0] ? darwin_tmp : NULL,
+        "/tmp",
+        NULL
+    };
+    char cid_esc[128], hello[256], resp[1024];
+    discord_escape_json(client_id, cid_esc, sizeof(cid_esc));
+    int hlen = snprintf(hello, sizeof(hello), "{\"v\":1,\"client_id\":\"%s\"}", cid_esc);
+    if (hlen <= 0) return -1;
+
+    for (int d = 0; d < 4; d++) {
+        if (!dirs[d] || !dirs[d][0]) continue;
+        size_t dlen = strlen(dirs[d]);
+        const char *sep = (dlen > 0 && dirs[d][dlen - 1] == '/') ? "" : "/";
+        for (int i = 0; i < 10 && !atomic_load(&discord_rpc_stop_flag); i++) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s%sdiscord-ipc-%d", dirs[d], sep, i);
+            int fd = discord_connect_socket(path);
+            if (fd < 0) continue;
+            uint32_t op = 0;
+            size_t rlen = 0;
+            if (discord_write_frame(fd, 0, hello, (size_t)hlen) == 0 &&
+                discord_read_frame(fd, &op, resp, sizeof(resp), &rlen) == 0 && op == 1) {
+                return fd;
+            }
+            close(fd);
+        }
+    }
+    return -1;
+}
+
+// Menus and loading screens usually stop submitting temporal scene frames.
+static _Atomic uint64_t discord_scene_ns;
+static int discord_playing(void)
+{
+    uint64_t last = atomic_load(&discord_scene_ns);
+    return last && now_ns() - last < 3000000000ULL;
+}
+
+static void *discord_rpc_loop(void *arg)
+{
+    (void)arg;
+    const char *env_cid = getenv("WINMAC_DISCORD_CLIENT_ID");
+    const char *client_id = (env_cid && env_cid[0]) ? env_cid : DISCORD_DEFAULT_CLIENT_ID;
+    long long start_epoch = (long long)time(NULL);
+    unsigned int pid = (unsigned int)getpid();
+    uint64_t nonce = 1;
+    int fd = -1;
+
+    while (!atomic_load(&discord_rpc_stop_flag)) {
+        if (fd < 0) {
+            fd = discord_connect_and_handshake(client_id);
+            if (fd >= 0) {
+                fprintf(stderr, "winmac_metal: Discord RPC connected (client_id=%s)\n", client_id);
+            }
+        }
+        int playing = discord_playing();
+        if (fd >= 0) {
+            char payload[768], resp[1024];
+            int plen = snprintf(payload, sizeof(payload),
+                "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%u,\"activity\":{\"details\":\"WinMac - %s\",\"timestamps\":{\"start\":%lld}}},\"nonce\":\"%llu\"}",
+                pid, playing ? "Playing" : "Menus", start_epoch, (unsigned long long)nonce++);
+            uint32_t op = 0;
+            size_t rlen = 0;
+            int ok = (plen > 0 && discord_write_frame(fd, 1, payload, (size_t)plen) == 0 &&
+                      discord_read_frame(fd, &op, resp, sizeof(resp), &rlen) == 0);
+            if (ok && op == 3) {
+                ok = (discord_write_frame(fd, 4, resp, rlen) == 0);
+            } else if (ok && op == 2) {
+                ok = 0;
+            }
+            if (!ok) {
+                close(fd);
+                fd = -1;
+            }
+        }
+        for (int i = 0; i < 60 && !atomic_load(&discord_rpc_stop_flag); i++) {
+            usleep(250000);
+            if (fd >= 0 && playing != discord_playing()) break;
+        }
+    }
+
+    if (fd >= 0) {
+        char clear[256];
+        int clen = snprintf(clear, sizeof(clear),
+            "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%u,\"activity\":null},\"nonce\":\"%llu\"}",
+            pid, (unsigned long long)nonce++);
+        if (clen > 0) discord_write_frame(fd, 1, clear, (size_t)clen);
+        discord_write_frame(fd, 2, "{}", 2);
+        close(fd);
+    }
+    return NULL;
+}
+
+static void discord_rpc_stop(void)
+{
+    if (!atomic_exchange(&discord_rpc_running, 0)) return;
+    atomic_store(&discord_rpc_stop_flag, 1);
+    pthread_join(discord_rpc_tid, NULL);
+}
+
+static void discord_rpc_start(void)
+{
+    const char *v = getenv("WINMAC_DISCORD_RPC");
+    if (!v || strcmp(v, "1") != 0) return;
+    if (atomic_exchange(&discord_rpc_running, 1)) return;
+    atomic_store(&discord_rpc_stop_flag, 0);
+    if (pthread_create(&discord_rpc_tid, NULL, discord_rpc_loop, NULL) != 0) {
+        atomic_store(&discord_rpc_running, 0);
+        return;
+    }
+    atexit(discord_rpc_stop);
+}
+
+
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's pipeline rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
 static BOOL fg_drawable_fallback(void)
@@ -2698,7 +2996,7 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         static dispatch_once_t prewarm_once;
-        dispatch_once(&prewarm_once, ^{ mfx_prewarm(); });
+        dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
@@ -3018,6 +3316,7 @@ static NTSTATUS present(void *p)
                                 }
                                 // The frame-rate overlay as the last real frame had it (its samples are the real frames').
                                 if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved) {
+                                    fit_fps_hud(&fg_hud_last, itarget.width, itarget.height, iviewport.width, iviewport.height);
                                     [ienc setRenderPipelineState:fps_hud_pipeline];
                                     [ienc setVertexBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
                                     [ienc setFragmentBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
@@ -3161,7 +3460,8 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)viewport.width, (float)viewport.height, mfx_fg_enabled && mfx_fg_ok);
+            fill_fps_hud(&hud, mfx_fg_enabled && mfx_fg_ok);
+            fit_fps_hud(&hud, target.width, target.height, viewport.width, viewport.height);
             fg_hud_last = hud; fg_hud_saved = 1;
             [encoder setRenderPipelineState:fps_hud_pipeline];
             [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
@@ -5205,299 +5505,14 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 }
 
 // Compute kernels for WINMAC_AMBIENT=estimate (MSL port of ambient_estimate_set.rs::SOURCE).
-static const char *AMBIENT_SOURCE =
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u;\n"
-    "struct AmbientSet {\n"
-    "    float level; float strength; float radius; float near_z;\n"
-    "    float tan_y; float follow; float most; uint width;\n"
-    "    uint height; uint flat; float air; uint slices;\n"
-    "    float jump; float fresh; float dt; float held;\n"
-    "    float mean_part; float turn; float least_part; float most_part;\n"
-    "    float sky_gain; float sky_least; float sky_power; float floor_r;\n"
-    "    float floor_g; float floor_b; uint sky_width; uint sky_height;\n"
-    "    float reflect_least;\n"
-    "};\n"
-    "static inline float luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }\n"
-    "static inline float3 seen(texture2d<float, access::read> depth, int2 p, float2 size, float near_z, float tan_y) {\n"
-    "    int2 c = clamp(p, int2(0, 0), int2(size) - 1);\n"
-    "    float d = depth.read(uint2(c)).x;\n"
-    "    float z = min(near_z / max(d, 1e-7f), 1000.0f);\n"
-    "    float2 ndc = (float2(p) + 0.5f) / size * 2.0f - 1.0f;\n"
-    "    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);\n"
-    "}\n"
-    "static inline float3 unpack9995(uint v) {\n"
-    "    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) * exp2(float(v >> 27u) - 24.0f);\n"
-    "}\n"
-    "static inline uint pack9995(float3 c) {\n"
-    "    c = clamp(c, 0.0f, 65408.0f);\n"
-    "    float top = max(c.x, max(c.y, c.z));\n"
-    "    int e = clamp(int(floor(log2(max(top, 1e-9f)))) + 16, 0, 31);\n"
-    "    float scale = exp2(float(24 - e));\n"
-    "    if (top * scale >= 511.5f) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }\n"
-    "    uint3 m = min(uint3(c * scale + 0.5f), uint3(511u));\n"
-    "    return m.x | (m.y << 9u) | (m.z << 18u) | (uint(e) << 27u);\n"
-    "}\n"
-    "kernel void ambient_keep(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
-    "                         texture2d<float, access::read> radiance [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= CX || at.y >= CY) return;\n"
-    "    float3 sum = float3(0.0f);\n"
-    "    for (uint y = 0; y < 5; y++)\n"
-    "        for (uint x = 0; x < 5; x++) {\n"
-    "            uint2 p = uint2((float2(at) + (float2(x, y) + 0.5f) / 5.0f) * float2(s.width, s.height) / float2(CX, CY));\n"
-    "            p = min(p, uint2(s.width - 1, s.height - 1));\n"
-    "            float3 c = radiance.read(p).xyz;\n"
-    "            bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
-    "            if (!sane) c = float3(0.0f);\n"
-    "            sum += c / max(1.0f, luma(c) / 20.0f);\n"
-    "        }\n"
-    "    cells[at.y * CX + at.x] = float4(sum / 25.0f, 1.0f);\n"
-    "}\n"
-    "kernel void ambient_mean(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
-    "                         texture2d<float, access::read> sky [[texture(2)]]) {\n"
-    "    float3 sum = float3(0.0f);\n"
-    "    for (uint i = 0; i < CELLS; i++) sum += cells[i].xyz;\n"
-    "    float4 was = cells[CELLS];\n"
-    "    float3 mean = sum / float(CELLS);\n"
-    "    float a = max(luma(mean), 1e-5f), b = max(luma(was.xyz), 1e-5f);\n"
-    "    bool jumped = s.jump > 0.0f && max(a / b, b / a) > s.jump;\n"
-    "    float age = 0.001f;\n"
-    "    if (was.w > 0.0f && !jumped && all(isfinite(was.xyz))) { age = was.w + s.dt; mean = mix(was.xyz, mean, s.follow); }\n"
-    "    if (!all(isfinite(mean))) { mean = float3(0.0f); age = 0.001f; }\n"
-    "    cells[CELLS] = float4(mean, age);\n"
-    "    float3 least_light = float3(s.floor_r, s.floor_g, s.floor_b);\n"
-    "    if (s.sky_gain > 0.0f && s.sky_width > 0 && s.sky_height > 0) {\n"
-    "        float3 all = float3(0.0f);\n"
-    "        const uint N = 8u;\n"
-    "        for (uint y = 0; y < N; y++)\n"
-    "            for (uint x = 0; x < N; x++) {\n"
-    "                uint2 sp = uint2((x * 2u + 1u) * s.sky_width / (N * 2u), (y * 2u + 1u) * s.sky_height / (N * 2u));\n"
-    "                all += clamp(sky.read(sp).xyz, 0.0f, 8.0f);\n"
-    "            }\n"
-    "        float3 dome = all / float(N * N);\n"
-    "        float m = luma(dome);\n"
-    "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
-    "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
-    "        least_light = hue * (s.sky_gain * pow(max(m, 0.0f), s.sky_power) + s.sky_least);\n"
-    "    }\n"
-    "    cells[FLOOR_AT] = float4(least_light, 1.0f);\n"
-    "}\n"
-    "kernel void ambient_place(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
-    "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= CX || at.y >= CY) return;\n"
-    "    float2 size = float2(s.width, s.height);\n"
-    "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(CX, CY)), size, s.near_z, s.tan_y);\n"
-    "    cells[CELLS + 1u + at.y * CX + at.x] = float4(p, p.z * p.z);\n"
-    "}\n"
-    "kernel void ambient_gather(device const float4 *cells [[buffer(0)]], device float4 *points [[buffer(1)]],\n"
-    "#if AMBIENT_DEPTH_CACHE\n"
-    "                           device float *sample_z [[buffer(3)]],\n"
-    "#endif\n"
-    "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
-    "                           uint2 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= PX || at.y >= PY) return;\n"
-    "    float2 size = float2(s.width, s.height);\n"
-    "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
-    "#if AMBIENT_DEPTH_CACHE\n"
-    "    sample_z[at.y * PX + at.x] = p.z;\n"
-    "#endif\n"
-    "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
-    "    float whole = 0.0f;\n"
-    "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
-    // Six divides the 2,304 cells exactly. Keep every sample and the accumulation order.
-    "#if AMBIENT_UNROLL\n"
-    "#pragma clang loop unroll_count(6)\n"
-    "#endif\n"
-    "    for (uint i = 0; i < CELLS; i++) {\n"
-    "        float4 c = cells[CELLS + 1u + i];\n"
-    "        float3 L = cells[i].xyz;\n"
-    "        float3 d = c.xyz - p;\n"
-    "        float dd = dot(d, d);\n"
-    "#if AMBIENT_RECIP\n"
-    // Both denominators are positive (dd >= 0, r2 >= 0.25). Only these two operations
-    // relax rounding. The lighting history and its finite checks still use safe math.
-    "        float w = c.w * fast::divide(1.0f, dd + r2);\n"
-    "        float3 dir = d * rsqrt(dd + 0.25f * r2);\n"
-    "#else\n"
-    "        float w = c.w / (dd + r2);\n"
-    "        float3 dir = d / sqrt(dd + 0.25f * r2);\n"
-    "#endif\n"
-    "        whole += w; toward += w * dir; light += w * L;\n"
-    "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
-    "    }\n"
-    "    whole = max(whole, 1e-6f); light /= whole; toward /= whole;\n"
-    "    uint at0 = (at.y * PX + at.x) * 3u;\n"
-    "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
-    "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
-    "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
-    "}\n"
-    "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
-    "#if AMBIENT_UNROLL_AO\n"
-    "                          constant float2 &spiral [[buffer(4)]],\n"
-    "#endif\n"
-    "#if AMBIENT_DEPTH_CACHE\n"
-    "                          device const float *sample_z [[buffer(3)]],\n"
-    "#endif\n"
-    "                          constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
-    "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= s.width || at.y >= s.height) return;\n"
-    "    float2 size = float2(s.width, s.height);\n"
-    "    int2 p = int2(at);\n"
-    "    float4 around = cells[CELLS];\n"
-    "    float3 found = around.xyz * s.level;\n"
-    "    float open = 1.0f;\n"
-    "    if (s.flat == 0u) {\n"
-    "        float3 c = seen(depth, p, size, s.near_z, s.tan_y);\n"
-    "        float3 l = seen(depth, p + int2(-1, 0), size, s.near_z, s.tan_y);\n"
-    "        float3 r = seen(depth, p + int2(1, 0), size, s.near_z, s.tan_y);\n"
-    "        float3 u = seen(depth, p + int2(0, -1), size, s.near_z, s.tan_y);\n"
-    "        float3 d = seen(depth, p + int2(0, 1), size, s.near_z, s.tan_y);\n"
-    "        float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;\n"
-    "        float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;\n"
-    "        float3 n = normalize(cross(dy, dx) + float3(0.0f, 0.0f, -1e-9f));\n"
-    "        if (dot(n, c) > 0.0f) n = -n;\n"
-    "        float px = min(s.radius * size.y / (2.0f * s.tan_y * c.z), 128.0f);\n"
-    "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
-    "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
-    "            float shut = 0.0f;\n"
-    "#if AMBIENT_SHADE\n"
-    "            float2 invSize = 1.0f / size;\n"
-    "            float xScale = s.tan_y * size.x / size.y;\n"
-    "            float invRadius2 = 1.0f / (s.radius * s.radius);\n"
-    "#endif\n"
-    "            const int N = 12;\n"
-    "#if AMBIENT_OCCLUSION_UNROLL\n"
-    // Binary32 results of sqrt((i + 0.5) / 12) in the rolled Metal loop on M2 Pro.
-    // Constant folding the expression changes some radii by one ULP, moving
-    // samples across pixel boundaries when the offset rounds to an integer.
-    "            constexpr float radii[N] = {\n"
-    "                0.20412415f, 0.35355338f, 0.45643547f, 0.5400617f,\n"
-    "                0.61237246f, 0.6770032f, 0.7359801f, 0.7905694f,\n"
-    "                0.84162545f, 0.8897566f, 0.9354143f, 0.978945f };\n"
-    "#pragma clang loop unroll(full)\n"
-    "#elif AMBIENT_UNROLL_AO\n"
-    "#pragma clang loop unroll_count(12)\n"
-    "#endif\n"
-    "            for (int i = 0; i < N; i++) {\n"
-    "#if AMBIENT_OCCLUSION_UNROLL\n"
-    // Noise is nonnegative. abs keeps the phase product rounded separately
-    // even at i == 1, where the compiler can contract the other multiply.
-    "                float a = fma(float(i), 2.399963f, abs(noise * 6.2831853f));\n"
-    "                float2 o = float2(cos(a), sin(a)) * (radii[i] * px);\n"
-    "#elif AMBIENT_UNROLL_AO\n"
-    "                float a = float(i) * spiral.x + noise * 6.2831853f;\n"
-    "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / spiral.y) * px);\n"
-    "#else\n"
-    "                float a = float(i) * 2.399963f + noise * 6.2831853f;\n"
-    "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / float(N)) * px);\n"
-    "#endif\n"
-    "#if AMBIENT_SHADE\n"
-    "                int2 q = p + int2(round(o));\n"
-    "                float raw = depth.read(uint2(clamp(q, int2(0), int2(size) - 1))).x;\n"
-    "                float z = min(fast::divide(s.near_z, max(raw, 1e-7f)), 1000.0f);\n"
-    "                float2 ndc = (float2(q) + 0.5f) * invSize * 2.0f - 1.0f;\n"
-    "                float3 v = float3(ndc.x * xScale * z, -ndc.y * s.tan_y * z, z) - c;\n"
-    "#else\n"
-    "                float3 v = seen(depth, p + int2(round(o)), size, s.near_z, s.tan_y) - c;\n"
-    "#endif\n"
-    "                float vv = dot(v, v);\n"
-    "                float over = dot(v, n) - 0.004f * c.z - 0.005f;\n"
-    "#if AMBIENT_SHADE\n"
-    "                shut += max(over, 0.0f) * rsqrt(vv + 1e-6f) * saturate(1.0f - vv * invRadius2);\n"
-    "#else\n"
-    "                shut += max(over, 0.0f) / sqrt(vv + 1e-6f) * saturate(1.0f - vv / (s.radius * s.radius));\n"
-    "#endif\n"
-    "            }\n"
-    "            open = saturate(1.0f - s.strength * 2.0f * shut / float(N));\n"
-    "        }\n"
-    "        float2 g = (float2(p) + 0.5f) / size * float2(PX, PY) - 0.5f + (noise - 0.5f) * 0.5f;\n"
-    "        int2 g0 = int2(floor(g));\n"
-    "        float2 f = g - float2(g0);\n"
-    "        float4 sr = float4(0.0f), sg = float4(0.0f), sb = float4(0.0f);\n"
-    "#if AMBIENT_SHADE\n"
-    "        float invZ = 1.0f / c.z;\n"
-    "#endif\n"
-    "        float sum = 0.0f;\n"
-    "        for (int k = 0; k < 4; k++) {\n"
-    "            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
-    "#if AMBIENT_DEPTH_CACHE\n"
-    "            float z = sample_z[uint(q.y) * PX + uint(q.x)];\n"
-    "#else\n"
-    "            float z = seen(depth, int2((float2(q) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y).z;\n"
-    "#endif\n"
-    "            float bx = (k & 1) != 0 ? f.x : 1.0f - f.x;\n"
-    "            float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
-    "#if AMBIENT_SHADE\n"
-    "            float w = fast::divide(bx * by + 1e-3f, 0.02f + abs(z - c.z) * invZ);\n"
-    "#else\n"
-    "            float w = (bx * by + 1e-3f) / (0.02f + abs(z - c.z) / c.z);\n"
-    "#endif\n"
-    "            uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
-    "            sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
-    "        }\n"
-    "#if AMBIENT_SHADE\n"
-    "        float invSum = 1.0f / sum;\n"
-    "        float3 all = float3(sr.w, sg.w, sb.w) * invSum;\n"
-    "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) * invSum;\n"
-    "#else\n"
-    "        float3 all = float3(sr.w, sg.w, sb.w) / sum;\n"
-    "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;\n"
-    "#endif\n"
-    "        lit = clamp(lit, s.least_part * all, s.most_part * all);\n"
-    "        found = mix(lit, around.xyz, s.mean_part) * s.level * open;\n"
-    "    }\n"
-    "    found = max(found, cells[FLOOR_AT].xyz * open);\n"
-    "    float3 written = found;\n"
-    "    if (s.most > 0.0f) {\n"
-    "        float3 was = unpack9995(light.read(at).x);\n"
-    "        float bound = s.most;\n"
-    "        if (s.fresh > 0.0f) bound = mix(1.0f, s.most, saturate(around.w / s.fresh));\n"
-    "        float top = max(luma(found) * bound, 1e-6f);\n"
-    "        was *= min(1.0f, top / max(luma(was), 1e-6f));\n"
-    "        written = max(was, found);\n"
-    "    }\n"
-    "    light.write(uint4(pack9995(written), 0u, 0u, 0u), at);\n"
-    "}\n"
-    "kernel void ambient_air(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
-    "                        constant AmbientSet &s [[buffer(2)]], texture3d<float, access::read_write> scattered [[texture(0)]],\n"
-    "                        uint3 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= s.width || at.y >= s.height || at.z >= s.slices) return;\n"
-    "    uint2 q = min(uint2((float2(at.xy) + 0.5f) / float2(s.width, s.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));\n"
-    "    uint at0 = (q.y * PX + q.x) * 3u;\n"
-    "    float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
-    "    float away = float(at.z) / float(s.slices);\n"
-    "    float cap = s.air * max(mix(luma(cells[CELLS].xyz), luma(seen_there), away), luma(cells[FLOOR_AT].xyz));\n"
-    "    float4 c = scattered.read(at);\n"
-    "    float has = luma(c.xyz);\n"
-    "    if (has > cap) scattered.write(float4(c.xyz * (cap / has), c.w), at);\n"
-    "}\n"
-    "kernel void ambient_hold(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
-    "                         constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
-    "                         uint2 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= s.width || at.y >= s.height) return;\n"
-    "    uint2 q = min(uint2((float2(at) + 0.5f) / float2(s.width, s.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));\n"
-    "    uint at0 = (q.y * PX + q.x) * 3u;\n"
-    "    float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
-    "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz)) * s.held;\n"
-    "    float3 there = unpack9995(light.read(at).x);\n"
-    "    float has = luma(there);\n"
-    "    if (has > cap) {\n"
-    "        light.write(uint4(pack9995(there * (cap / has)), 0u, 0u, 0u), at);\n"
-    "    } else if (s.reflect_least > 0.0f) {\n"
-    "        float3 around = mix(seen_there, cells[CELLS].xyz, s.mean_part) * s.level;\n"
-    "        if (luma(around) < luma(cells[FLOOR_AT].xyz)) around = cells[FLOOR_AT].xyz;\n"
-    "        float3 least = around * s.reflect_least;\n"
-    "        if (has < luma(least)) light.write(uint4(pack9995(least), 0u, 0u, 0u), at);\n"
-    "    }\n"
-    "}\n";
+#include "ambient-source.h"
 
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {
-    static id<MTLComputePipelineState> made[7];
+    static id<MTLComputePipelineState> made[8];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -5526,8 +5541,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "winmac_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
-        static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
-        for (int i = 0; i < 7; i++) {
+        static NSString *names[8] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold", @"ambient_hold_f"};
+        for (int i = 0; i < 8; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "winmac_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
@@ -5566,7 +5581,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 fprintf(stderr, "winmac_metal: ambient depth cache unavailable, using original pipelines\n");
         }
     });
-    return pass < 7 ? made[pass] : nil;
+    return pass < 8 ? made[pass] : nil;
 }
 
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)
@@ -6338,8 +6353,9 @@ static NTSTATUS submit(void *p)
         // dispatch of one record and no count buffer runs from the title's own arguments, with no clamp dispatch
         // ahead of it and no encoder ended for one. `1`: always. `2`: the encoder is ended first (a fence) where
         // work of this encoder may have written the arguments: after a barrier, or where the pipeline changes.
-        // 3 fences after explicit barriers only.
-        // 4 relaxes mode 2 only between consecutive indirect consumers of the same argument buffer.
+        // 3 fences after explicit barriers and emits an in-encoder compute memory barrier on pipeline changes.
+        // 4 relaxes mode 2 only between consecutive indirect consumers of the same indirect argument address
+        // (buffer + offset), emitting an in-encoder compute memory barrier on pipeline changes.
         // This assumes the title marks writes between those consumers with a barrier.
         // The clamp it leaves out caps a record's groups; a title's record of garbage is the GPU's to run.
         static int direct_ind_c = -1;
@@ -6598,9 +6614,12 @@ static NTSTATUS submit(void *p)
                 if (o[0] == 2) {
                     COMPUTE
                     int direct = direct_dispatch(o, direct_ind_c);
+                    u64 ind_addr = 0;
                     if (direct) {
+                        __unsafe_unretained id<MTLBuffer> ind_buf = OBJ(o[1]);
+                        ind_addr = ind_buf ? (ind_buf.gpuAddress + o[2]) : o[1];
                         enum indirect_fence reason = indirect_fence_for(direct_ind_c, ind_c_saw_barrier,
-                            cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, o[1]);
+                            cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, ind_addr);
                         if (compute_wrote_since_enc && reason != IND_NONE) {
                             END_COMPUTE
                             COMPUTE
@@ -6695,7 +6714,7 @@ static NTSTATUS submit(void *p)
                         } else if (gt_cur->last_pipe != o[8]) { gt_cur->pipes++; gt_cur->last_pipe = o[8]; }
                         gt_cur->calls += (uint32_t)records;
                     }
-                    if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
+                    if (compute_dirty && (serial_compute == 2 || (direct && direct_ind_c >= 3)) && cur_cpipe && cur_cpipe != o[8]) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
@@ -6716,7 +6735,7 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
                     compute_dirty = 1;
-                    previous_indirect_buffer = direct ? o[1] : 0;
+                    previous_indirect_buffer = direct ? ind_addr : 0;
                     compute_wrote_since_enc = 1;
                     break;
                 }
@@ -6898,6 +6917,7 @@ static NTSTATUS submit(void *p)
                 id<MTLTexture> reactive_tex = o[4] ? OBJ(o[4]) : nil;
                 id<MTLTexture> dst_tex = o[5] ? OBJ(o[5]) : nil;
                 if (!color_tex || !dst_tex) { ok = 0; break; }
+                atomic_store(&discord_scene_ns, now_ns());
                 uint32_t in_w = (uint32_t)(o[6] & 0xffffffffull);
                 uint32_t in_h = (uint32_t)(o[6] >> 32);
                 uint32_t out_w = (uint32_t)(o[7] & 0xffffffffull);
@@ -7571,7 +7591,14 @@ static NTSTATUS submit(void *p)
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
-                    da.clearDepth = as_float(dp[3]);
+                    double cd = as_float(dp[3]);
+                    if (da.loadAction == MTLLoadActionClear
+                        && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
+                        && cd > 0.0 && cd < 1.0) {
+                        cd = (floor(cd * 65535.0 + 0.5) + 0.25) / 65535.0;
+                        if (cd > 1.0) cd = 1.0;
+                    }
+                    da.clearDepth = cd;
                 }
                 if (st[0]) {
                     __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
@@ -7978,8 +8005,8 @@ static NTSTATUS submit(void *p)
                 depth_gather = store_depth ? o : NULL;
                 if (store_depth) ap = cached_gather;
                 if (use_depth) ap = cached_raise;
-                static const MTLSize tgs[7] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
+                static const MTLSize tgs[8] = {
+                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}
                 };
                 // The stream counts 8x8 shading tiles. Combine 4x4 of them;
                 // ambient_raise bounds-checks the last partial row and column.
@@ -8712,6 +8739,20 @@ static NTSTATUS placed(void *p)
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
 
+static int format_supports_shader_atomic(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint:
+        return 1;
+    case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRG32Sint:
+        return winmac_family(device) >= 1009;
+    default:
+        return 0;
+    }
+}
+
 static NTSTATUS make_texture(void *p)
 {
     struct texture_args *a = p;
@@ -8725,7 +8766,16 @@ static NTSTATUS make_texture(void *p)
         d.arrayLength = a->layers ? a->layers : 1;
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
-        d.usage = (MTLTextureUsage)a->usage;
+        MTLTextureUsage u = (MTLTextureUsage)a->usage;
+        const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
+        if (u & kAtomic) {
+            int ok_atomic = 0;
+            if (@available(macOS 14.0, *)) {
+                ok_atomic = d.sampleCount == 1 && format_supports_shader_atomic(d.pixelFormat);
+            }
+            if (!ok_atomic) u &= ~kAtomic;
+        }
+        d.usage = u;
         d.storageMode = (MTLStorageMode)a->storage;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
@@ -8736,6 +8786,20 @@ static NTSTATUS make_texture(void *p)
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
+        if (!t && (d.usage & kAtomic)) {
+            static _Atomic uint32_t atomic_fb_warn = 0;
+            if (atomic_fetch_add(&atomic_fb_warn, 1) < 8) {
+                fprintf(stderr, "winmac_metal: make_texture rejected ShaderAtomic fmt=%lu type=%lu %lux%lu; retrying without\n",
+                        (unsigned long)d.pixelFormat, (unsigned long)d.textureType,
+                        (unsigned long)d.width, (unsigned long)d.height);
+            }
+            d.usage &= ~kAtomic;
+            if (a->storage == MTLStorageModePrivate) {
+                t = alloc_private_texture(d);
+                pooled = (t != nil);
+            }
+            if (!t) t = [device newTextureWithDescriptor:d];
+        }
         if (!t) return 0;
         if (!pooled) { make_resident(t); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
         a->resource_id = t.gpuResourceID._impl;
@@ -8747,7 +8811,7 @@ static NTSTATUS make_texture(void *p)
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
 // function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -8760,12 +8824,19 @@ static NTSTATUS make_sampler(void *p)
         d.tAddressMode = (MTLSamplerAddressMode)a->v;
         d.rAddressMode = (MTLSamplerAddressMode)a->w;
         d.compareFunction = (MTLCompareFunction)a->compare;
+        if (a->reduction) {
+            if (@available(macOS 26.0, *)) {
+                d.reductionMode = (MTLSamplerReductionMode)a->reduction;
+            }
+        }
         d.maxAnisotropy = a->anisotropy ? a->anisotropy : 1;
         float lod_min, lod_max;
         uint32_t bits = (uint32_t)a->lod_min;
         memcpy(&lod_min, &bits, 4);
         bits = (uint32_t)a->lod_max;
         memcpy(&lod_max, &bits, 4);
+        if (!(lod_min >= 0.0f)) lod_min = 0.0f;
+        if (!(lod_max >= lod_min)) lod_max = lod_min;
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
         d.borderColor = (MTLSamplerBorderColor)a->border;
@@ -8836,11 +8907,21 @@ static NTSTATUS make_buffer_view(void *p)
     struct buffer_view_args *a = p;
     @autoreleasepool {
         id<MTLBuffer> b = OBJ(a->buffer);
+        MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
+        if (@available(macOS 14.0, *)) {
+            if (format_supports_shader_atomic((MTLPixelFormat)a->format))
+                usage |= kAtomic;
+        }
         MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)a->format
                                                                                          width:a->width
                                                                                resourceOptions:b.resourceOptions
-                                                                                         usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+                                                                                         usage:usage];
         id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        if (!t && (usage & kAtomic)) {
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        }
         if (!t) return 0;
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
@@ -8859,6 +8940,8 @@ static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 // backing a physical-page section, made resident (directly or via its heap).
 // With `ok` 2 on the way in (WINMAC_METAL_ALIAS_LAZY, as call 4 has it for wraps): a buffer of its own, in no
 // heap and not resident, so that a page of it nothing writes does not exist; call 17 makes it resident.
+// With ok=3 the GPU writes all consumed bytes before use. Older bridges
+// treat this as an ordinary resident buffer and still clear it.
 struct new_buffer_args { u64 len, ok, handle, gpu, cpu; };
 static NTSTATUS make_buffer(void *p)
 {
@@ -8866,6 +8949,7 @@ static NTSTATUS make_buffer(void *p)
     @autoreleasepool {
         if (a->len == 0) return 0;
         int deferred = a->ok == 2;
+        int blit_scratch = a->ok == 3;
         a->ok = 0;
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
@@ -8913,7 +8997,7 @@ static NTSTATUS make_buffer(void *p)
         }
         if (pooled) {
             // Reused heap regions are not guaranteed zeroed by Metal.
-            memset(b.contents, 0, a->len);
+            if (!blit_scratch) memset(b.contents, 0, a->len);
         } else {
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
