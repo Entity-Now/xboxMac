@@ -1,229 +1,203 @@
-//! Optional external `.asi` / `.dll` plugin loader (`WINMAC_MODS_DIR`).
+//! Opt-in native mod loader for `.dll` and `.asi` plugins via `LoadLibraryW`.
 //!
-//! Off unless `WINMAC_MODS_DIR` names a directory outside the repository.
-//! Plugins are loaded via `LoadLibraryW` after the title image is mapped and
-//! bound, and before the title's entry point runs.
+//! Covered by `NOTICE` for earlier GPL-3.0-or-later sources.
+//! Opt-in on macOS: set `WINMAC_MODS=1` (loads from `mods/` beside the
+//! executable) or `WINMAC_MODS_DIR=<path>`.
+//!
+//! Note: script and gameplay mods work under Wine, while mods that hook
+//! Windows D3D12 APIs directly will not work on the native Metal backend.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+/// Plugin hosts that load the `.asi` files beside them themselves.
+const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
-/// Environment variable naming a folder of `.asi` / `.dll` plugins to load.
-#[cfg(windows)]
-pub const ENV: &str = "WINMAC_MODS_DIR";
-
-/// Parses `WINMAC_MODS_DIR`: unset or whitespace-only means disabled.
-pub fn configured_dir(value: Option<&str>) -> Option<PathBuf> {
-    let trimmed = value?.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(trimmed))
-    }
-}
-
-/// True when `path` has a `.asi` or `.dll` extension (ASCII case-insensitive).
-pub fn is_plugin_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("asi") || ext.eq_ignore_ascii_case("dll"))
-}
-
-/// Lists loadable `.asi` and `.dll` files directly inside `dir`, sorted
-/// deterministically by lowercase filename.
-pub fn discover(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut plugins = Vec::new();
-    let entries =
-        std::fs::read_dir(dir).with_context(|| format!("reading mods directory {}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.with_context(|| format!("reading entry in {}", dir.display()))?;
-        let path = entry.path();
-        if path.is_file() && is_plugin_file(&path) {
-            plugins.push(path);
-        }
-    }
-    plugins.sort_by(|a, b| {
-        let ka = a
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        let kb = b
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        ka.cmp(&kb).then_with(|| a.cmp(b))
-    });
-    Ok(plugins)
+/// What happened to one mod file in [`load_folders`].
+#[derive(Debug, PartialEq, Eq)]
+enum ModEvent {
+    /// Loaded.
+    Loaded(PathBuf),
+    /// `LoadLibraryW` failed with this Windows error.
+    Failed(PathBuf, u32),
+    /// An `.asi` beside a plugin host that loaded: the host loads it.
+    LeftToHost { asi: PathBuf, host: PathBuf },
 }
 
 #[cfg(windows)]
-mod win {
-    use std::ffi::c_void;
+fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
-
-    use anyhow::Result;
-
-    use super::{ENV, configured_dir, discover};
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn LoadLibraryW(filename: *const u16) -> *mut c_void;
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
         fn GetLastError() -> u32;
     }
-
-    /// Outcome of loading every plugin discovered in a directory.
-    #[derive(Debug, Default)]
-    pub struct LoadReport {
-        pub loaded: Vec<PathBuf>,
-        pub failed: Vec<(PathBuf, u32)>,
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated UTF-16 path; the module stays loaded for the process.
+    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if handle.is_null() {
+        // SAFETY: plain query of this thread's last error.
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(())
     }
+}
 
-    /// Loads every `.asi` and `.dll` in `dir` in sorted order via `LoadLibraryW`.
-    pub fn load_dir(dir: &Path) -> Result<LoadReport> {
-        let plugins = discover(dir)?;
-        let has_vicehook = plugins.iter().any(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("vicehook.dll"))
-        });
-        let mut report = LoadReport::default();
-        for path in plugins {
-            if has_vicehook
-                && path
-                    .extension()
-                    .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("asi"))
-            {
-                continue;
+#[cfg(not(windows))]
+fn load_library(_path: &Path) -> Result<(), u32> {
+    Err(0)
+}
+
+fn has_ext(path: &Path, ext: &str) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn load_folders(
+    folders: Vec<Vec<PathBuf>>,
+    mut load: impl FnMut(&Path) -> Result<(), u32>,
+    mut event: impl FnMut(ModEvent),
+) {
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
+        match load(&path) {
+            Ok(()) => {
+                event(ModEvent::Loaded(path));
+                true
             }
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            // SAFETY: `wide` is a NUL-terminated UTF-16 path string valid for the call.
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if module.is_null() {
-                // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
-                let err = unsafe { GetLastError() };
-                report.failed.push((path, err));
-            } else {
-                report.loaded.push(path);
+            Err(code) => {
+                event(ModEvent::Failed(path, code));
+                false
             }
         }
-        Ok(report)
-    }
-
-    /// Loads plugins from `WINMAC_MODS_DIR` when set, logging each result.
-    pub fn load_from_env() {
-        let raw = std::env::var(ENV).ok();
-        let Some(dir) = configured_dir(raw.as_deref()) else {
-            return;
-        };
-        match load_dir(&dir) {
-            Ok(report) => {
-                if report.loaded.is_empty() && report.failed.is_empty() {
-                    println!("mods           no .asi or .dll plugins found in {}", dir.display());
-                    return;
-                }
-                for path in &report.loaded {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    println!("mods           loaded {name}");
-                }
-                for (path, err) in &report.failed {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    println!("mods           failed to load {name} (win32 error {err})");
-                }
+    };
+    for mut files in folders {
+        files.sort();
+        let host = files
+            .iter()
+            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
+            .cloned();
+        let mut waiting: Vec<PathBuf> = Vec::new();
+        let mut host_loaded = false;
+        for path in files {
+            let Some(name) = lower(&path) else { continue };
+            if !seen.insert(name) {
+                continue;
             }
-            Err(why) => {
-                println!("mods           {why:#}");
+            if host.is_some() && has_ext(&path, "asi") {
+                waiting.push(path);
+            } else if host.as_ref() == Some(&path) {
+                host_loaded = load_one(path, &mut event);
+            } else {
+                load_one(path, &mut event);
+            }
+        }
+        for asi in waiting {
+            match &host {
+                Some(host) if host_loaded => event(ModEvent::LeftToHost { asi, host: host.clone() }),
+                _ => {
+                    load_one(asi, &mut event);
+                }
             }
         }
     }
 }
 
-#[cfg(windows)]
-pub use win::load_from_env;
+fn mod_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = std::env::var_os("WINMAC_MODS_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(dir));
+    }
+    if std::env::var("WINMAC_MODS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        && let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods")))
+        && !dirs.contains(&dir)
+    {
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// Loads `.dll` and `.asi` plugins when `WINMAC_MODS=1` or `WINMAC_MODS_DIR` is set.
+pub fn load_mods() {
+    let dirs = mod_dirs();
+    if dirs.is_empty() {
+        return;
+    }
+    let folders: Vec<Vec<PathBuf>> = dirs
+        .iter()
+        .filter_map(|dir| {
+            let entries = std::fs::read_dir(dir).ok()?;
+            let mut files = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && (has_ext(&path, "dll") || has_ext(&path, "asi")) {
+                    files.push(path);
+                }
+            }
+            Some(files)
+        })
+        .collect();
+    load_folders(folders, load_library, |ev| match ev {
+        ModEvent::Loaded(path) => {
+            println!("mod            loaded {}", path.display());
+            tracing::info!(path = %path.display(), "mods: loaded");
+        }
+        ModEvent::Failed(path, code) => {
+            tracing::warn!(path = %path.display(), code, "mods: LoadLibraryW failed");
+        }
+        ModEvent::LeftToHost { asi, host } => {
+            tracing::info!(
+                asi = %asi.display(),
+                host = %host.display(),
+                "mods: deferred .asi to plugin host"
+            );
+        }
+    });
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "winmac-mods-test-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
-    }
-
     #[test]
-    fn configured_dir_ignores_unset_and_blank() {
-        assert_eq!(configured_dir(None), None);
-        assert_eq!(configured_dir(Some("")), None);
-        assert_eq!(configured_dir(Some("   \t  ")), None);
+    fn defers_asi_to_loaded_host_and_deduplicates_across_folders() {
+        let f1 = vec![
+            PathBuf::from("/a/alpha.asi"),
+            PathBuf::from("/a/vicehook.dll"),
+            PathBuf::from("/a/helper.dll"),
+        ];
+        let f2 = vec![PathBuf::from("/b/helper.dll"), PathBuf::from("/b/extra.asi")];
+        let mut events = Vec::new();
+        load_folders(vec![f1, f2], |_| Ok(()), |e| events.push(e));
         assert_eq!(
-            configured_dir(Some("  /tmp/mods  ")),
-            Some(PathBuf::from("/tmp/mods"))
+            events,
+            vec![
+                ModEvent::Loaded(PathBuf::from("/a/helper.dll")),
+                ModEvent::Loaded(PathBuf::from("/a/vicehook.dll")),
+                ModEvent::LeftToHost {
+                    asi: PathBuf::from("/a/alpha.asi"),
+                    host: PathBuf::from("/a/vicehook.dll"),
+                },
+                ModEvent::Loaded(PathBuf::from("/b/extra.asi")),
+            ]
         );
     }
 
     #[test]
-    fn discover_filters_and_sorts_case_insensitively() {
-        let dir = unique_temp_dir("discover");
-        std::fs::write(dir.join("z_second.asi"), b"").unwrap();
-        std::fs::write(dir.join("A_first.DLL"), b"").unwrap();
-        std::fs::write(dir.join("m_middle.Asi"), b"").unwrap();
-        std::fs::write(dir.join("notes.txt"), b"").unwrap();
-        std::fs::write(dir.join("no_ext"), b"").unwrap();
-        std::fs::create_dir(dir.join("nested")).unwrap();
-        std::fs::write(dir.join("nested").join("ignored.asi"), b"").unwrap();
-
-        let found = discover(&dir).unwrap();
-        let names: Vec<String> = found
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["A_first.DLL", "m_middle.Asi", "z_second.asi"]);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn discover_reports_missing_directory() {
-        let missing = std::env::temp_dir().join("winmac-mods-definitely-missing-dir");
-        let _ = std::fs::remove_dir_all(&missing);
-        assert!(discover(&missing).is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn load_dir_loads_valid_plugin_and_reports_corrupt_one() {
-        let dir = unique_temp_dir("wine-load");
-        let sys_dll = Path::new(r"C:\windows\system32\version.dll");
-        assert!(sys_dll.is_file(), "expected system DLL at {}", sys_dll.display());
-        std::fs::copy(sys_dll, dir.join("01_valid.asi")).unwrap();
-        std::fs::write(dir.join("02_broken.asi"), b"not a valid PE image").unwrap();
-
-        let report = win::load_dir(&dir).unwrap();
-        let loaded: Vec<String> = report
-            .loaded
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        let failed: Vec<(String, u32)> = report
-            .failed
-            .iter()
-            .map(|(p, err)| (p.file_name().unwrap().to_string_lossy().into_owned(), *err))
-            .collect();
-
-        assert_eq!(loaded, vec!["01_valid.asi"]);
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].0, "02_broken.asi");
-        assert_ne!(failed[0].1, 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
+    fn loads_asi_directly_when_host_fails() {
+        let f1 = vec![PathBuf::from("/a/alpha.asi"), PathBuf::from("/a/vicehook.dll")];
+        let mut events = Vec::new();
+        load_folders(
+            vec![f1],
+            |p| if p.ends_with("vicehook.dll") { Err(126) } else { Ok(()) },
+            |e| events.push(e),
+        );
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Failed(PathBuf::from("/a/vicehook.dll"), 126),
+                ModEvent::Loaded(PathBuf::from("/a/alpha.asi")),
+            ]
+        );
     }
 }

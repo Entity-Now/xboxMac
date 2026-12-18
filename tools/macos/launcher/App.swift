@@ -90,16 +90,11 @@ struct Launcher: View {
                     Text("Support").bold()
                 }.padding(.horizontal, 12).padding(.bottom, 4)
                 VStack(spacing: 6) {
-                    Link(destination: URL(string: "https://ko-fi.com/sahib453")!) {
-                        Label("Ko-fi", systemImage: "cup.and.saucer.fill").font(.headline).foregroundStyle(.white)
+                    Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
+                        Label("GitHub Sponsors", systemImage: "heart.fill").font(.headline).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 44)
                             .background(.red, in: RoundedRectangle(cornerRadius: 10))
-                    }.buttonStyle(.plain).help("Support WinMac on Ko-fi")
-                    Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
-                        Label("GitHub Sponsors", systemImage: "heart").font(.callout)
-                            .frame(maxWidth: .infinity).frame(height: 32)
-                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                    }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.85)).help("Sponsor the project on GitHub")
+                    }.buttonStyle(.plain).help("Sponsor the project on GitHub")
                 }.padding(.leading, 12)
                 Divider().padding(.vertical, 12)
                 HStack {
@@ -146,11 +141,17 @@ struct Launcher: View {
                         case .play: play
                         case .graphics:
                             options(display)
-                            Button("Prepare recent pipelines") {
-                                s.start(prepareRecent: true)
-                                if s.running { page = .session }
-                            }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
-                            Text("Uses previous play history to rebuild matching Metal pipelines. This can take several minutes and leaves your Play settings unchanged.")
+                            HStack(spacing: 10) {
+                                Button("Prepare all pipelines") {
+                                    s.start(prewarmMode: "pipelines")
+                                    if s.running { page = .session }
+                                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                                Button("Prepare recent pipelines") {
+                                    s.start(prepareRecent: true)
+                                    if s.running { page = .session }
+                                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                            }
+                            Text("Prepare all pipelines prebuilds every graphics and compute pipeline from the shader pack ahead of play; Prepare recent pipelines rebuilds only the pipelines used in earlier sessions. Both leave your Play settings unchanged.")
                                 .foregroundStyle(.secondary)
                             heading("World detail")
                             options(world)
@@ -267,7 +268,7 @@ struct Launcher: View {
             switch s.settings.values["RAYS"] {
             case "compute": options(compute)
             case "1":
-                Label("Replacement shaders on · 64 tracing shaders and 8 helpers", systemImage: "checkmark.circle.fill")
+                Label("The game's own ray programs, translated to Metal ray queries", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(mint)
                 if s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
                     Text("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.").foregroundStyle(.secondary)

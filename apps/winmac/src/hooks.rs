@@ -259,7 +259,7 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
     h
 }
 
-pub fn render_mode(base: usize, hash: &str) {
+pub fn render_mode(base: usize) {
     let Ok(mode) = std::env::var("WINMAC_UPSCALER_MODE") else { return };
     if matches!(mode.trim(), "" | "quality") {
         return;
@@ -268,18 +268,370 @@ pub fn render_mode(base: usize, hash: &str) {
         tracing::warn!("WINMAC_UPSCALER_MODE accepts balanced, quality or 50% through 66%, keeping the title's size");
         return;
     };
-    if hash != "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" {
-        tracing::warn!("render scale override unavailable for this title build");
-        return;
-    }
     let size = winmac_game::hooks::Function {
         rva: 0x28E_F680,
         entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
         rip_relative: &[],
     };
     let group = [("render size", &size, scaled_size as *const () as usize, &RENDER_SIZE)];
-    if group_matches(base, &group) && RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
+    if !group_matches(base, &group) {
+        tracing::warn!("render scale override unavailable for this title build");
+        return;
+    }
+    if RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
         tracing::info!("WINMAC_UPSCALER_MODE={mode}: using {percent}% render scale on the FidelityFX path");
+    }
+}
+
+static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn first_person_selecting() {
+    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
+    // as the title calls it.
+    let state = unsafe {
+        std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire))
+    }();
+    if state != 0 {
+        // SAFETY: the live object whose view mode the title's own test reads.
+        unsafe {
+            winmac_hle::firstperson::selecting(
+                (state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32,
+            )
+        };
+    }
+}
+
+#[unsafe(naked)]
+extern "C" fn first_person_select() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "call {selecting}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        selecting = sym first_person_selecting,
+        original = sym FIRST_PERSON_SELECT,
+    )
+}
+
+/// Detours the title's camera selector in the image at `base`, enabling the
+/// `first_person` option (F10 menu or F7) and the first-person FOV hook.
+pub fn first_person(base: usize) {
+    let Some(p) = winmac_game::hooks::hooks().first_person.as_ref() else {
+        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        return;
+    };
+    let f = &p.select;
+    // SAFETY: the image is mapped at `base`; verify entry bytes before detouring.
+    if unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry {
+        tracing::warn!("hook: camera selector at title+{:#x} does not match expected bytes", f.rva);
+        return;
+    }
+    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
+    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    // SAFETY: verified entry bytes, idle image, hook preserves all registers and stack.
+    match unsafe {
+        winmac_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            first_person_select as *const () as usize,
+            &FIRST_PERSON_SELECT,
+        )
+    } {
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle image as the selector above, whose bytes matched.
+            unsafe { crate::first_person_fov::install(base) };
+        }
+        Err(e) => tracing::warn!(
+            "hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing",
+            f.rva
+        ),
+    }
+}
+
+/// Leaves out the darker vignette when aiming or moving fast when `aim_vignette`
+/// is off (`WINMAC_AIM_VIGNETTE=0` or F10 `settings.ini`).
+pub fn aim_vignette(base: usize) {
+    use winmac_hle::settings::options::ScreenEffect;
+    if winmac_hle::settings::screen_effect_kept(ScreenEffect::AimVignette) {
+        return;
+    }
+    let Some(p) = winmac_game::hooks::hooks().aim_vignette.as_ref() else {
+        return;
+    };
+    for (rva, bytes) in p.guards {
+        // SAFETY: the image is mapped at `base`; verify bytes before writing.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if found != bytes {
+            tracing::warn!("hook: aim vignette not left out: title+{rva:#x} bytes differ");
+            return;
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    let ok = winmac_loader::patch_code(base as u64, aim as u32, &jne(a), &jmp(a))
+        && (winmac_loader::patch_code(base as u64, fast as u32, &jne(f), &jmp(f)) || {
+            winmac_loader::patch_code(base as u64, aim as u32, &jmp(a), &jne(a));
+            false
+        });
+    if ok {
+        tracing::info!("hook: aim and speed vignette left out (title+{aim:#x}, title+{fast:#x})");
+    } else {
+        tracing::warn!("hook: aim and speed vignette patch failed");
+    }
+}
+
+static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
+    // SAFETY: the title's settings block, writable on the applying thread.
+    unsafe { winmac_hle::settings::applying(settings as *mut u8) };
+    // SAFETY: original function with its own arguments.
+    let original: extern "system" fn(usize, usize, u32) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
+    original(manager, settings, flag)
+}
+
+extern "system" fn settings_asked(manager: usize) -> u64 {
+    // SAFETY: the title's frame settings manager at needs_update entry.
+    unsafe { winmac_hle::settings::asking(manager) };
+    // SAFETY: original function with its own argument.
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
+    original(manager)
+}
+
+/// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
+/// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`)
+/// reach the title both at startup and live from F10.
+pub fn title_settings(base: usize) {
+    let Some(m) = winmac_game::hooks::hooks().settings.as_ref() else {
+        return;
+    };
+    let group = [
+        ("frame_settings_mgr_apply", &m.apply, settings_applied as *const () as usize, &SETTINGS_APPLY),
+        ("frame_settings_mgr_needs_update", &m.needs_update, settings_asked as *const () as usize, &SETTINGS_ASK),
+    ];
+    if group_matches(base, &group) && place_group(base, &group) {
+        winmac_hle::settings::hook_manager(m.current_at, m.pending_flag_at);
+        tracing::debug!("hook: title frame settings manager detoured (motion blur)");
+    }
+}
+
+/// Opt-in bounded append guard for the 47,500-entry instance array (`WINMAC_INSTANCE_LIST_GUARD=1`).
+pub fn install_instance_list_guard(base: usize, size_of_image: usize) {
+    if std::env::var_os("WINMAC_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+        instance_list::install(base, size_of_image);
+    }
+}
+
+mod instance_list {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+    use winmac_game::hooks::InstanceList;
+
+    const STRIDE: usize = 32;
+    const PERMITS: usize = 256;
+    const CAPACITY: usize = 47_500;
+
+    #[derive(Clone, Copy)]
+    struct Layout {
+        add: usize,
+        first: usize,
+        end_at: usize,
+        last: usize,
+    }
+
+    impl Layout {
+        fn checked(base: usize, size: usize, list: InstanceList) -> Option<Self> {
+            let image_end = base.checked_add(size)?;
+            let add = base.checked_add(list.add.rva)?;
+            let first = base.checked_add(list.first)?;
+            let end_at = base.checked_add(list.end_at)?;
+            let span = end_at.checked_sub(first)?;
+            let capacity = span / STRIDE;
+            if base == 0
+                || add.checked_add(list.add.entry.len())? > image_end
+                || end_at.checked_add(size_of::<usize>())? > image_end
+                || !first.is_multiple_of(align_of::<usize>())
+                || !end_at.is_multiple_of(align_of::<AtomicUsize>())
+                || !span.is_multiple_of(STRIDE)
+                || capacity != CAPACITY
+                || capacity <= PERMITS
+            {
+                return None;
+            }
+            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
+            Some(Self { add, first, end_at, last })
+        }
+
+        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
+            let Self { first, last, end_at, .. } = self;
+            if !(first..last).contains(&end) || (end - first) % 32 != 0 {
+                return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
+                    Refusal::Capacity
+                } else {
+                    Refusal::Cursor
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        Capacity,
+        Cursor,
+        Permit,
+    }
+
+    struct Permit<'a>(&'a AtomicUsize);
+
+    impl<'a> Permit<'a> {
+        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
+            active
+                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                    n.checked_add(1).filter(|&next| next <= PERMITS)
+                })
+                .map_err(|_| Refusal::Permit)?;
+            Ok(Self(active))
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn forward(
+        layout: Layout,
+        active: &AtomicUsize,
+        cursor: impl FnOnce() -> usize,
+        original: impl FnOnce(usize) -> usize,
+        instance: usize,
+    ) -> Result<usize, Refusal> {
+        let _permit = Permit::take(active)?;
+        layout.check_cursor(cursor())?;
+        Ok(original(instance))
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
+    static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
+    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
+        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
+            (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
+        })
+        .is_ok()
+    }
+
+    fn refused(reason: Refusal) -> usize {
+        let count = match reason {
+            Refusal::Capacity => &CAPACITY_DROPS,
+            Refusal::Cursor => &CURSOR_DROPS,
+            Refusal::Permit => &PERMIT_DROPS,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        static START: OnceLock<Instant> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if log_due(&NEXT, START.get_or_init(Instant::now).elapsed().as_millis() as u64) {
+            tracing::warn!(
+                ?reason,
+                capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
+                invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
+                permits = PERMIT_DROPS.load(Ordering::Relaxed),
+                "instance list: skipped an append"
+            );
+        }
+        0
+    }
+
+    extern "system" fn add(instance: usize) -> usize {
+        let trampoline = ORIGINAL.load(Ordering::Acquire);
+        if trampoline == 0 {
+            return 0;
+        }
+        let Some(&layout) = LAYOUT.get() else { return 0 };
+        // SAFETY: the loader published the displaced entry with this ABI.
+        let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(trampoline) };
+        forward(
+            layout,
+            &ACTIVE,
+            || {
+                // SAFETY: checked entry bytes, bounds and alignment.
+                unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
+            },
+            |arg| original(arg),
+            instance,
+        )
+        .unwrap_or_else(refused)
+    }
+
+    pub(super) fn install(base: usize, size: usize) {
+        let Some(list) = winmac_game::hooks::hooks().instance_list else {
+            tracing::warn!("instance list: no guard for this build");
+            return;
+        };
+        let Some(layout) = Layout::checked(base, size, list) else {
+            tracing::warn!("instance list: invalid image layout");
+            return;
+        };
+        // SAFETY: checked bounds inside the mapped image.
+        let bytes = unsafe { std::slice::from_raw_parts(layout.add as *const u8, list.add.entry.len()) };
+        if bytes != list.add.entry || LAYOUT.set(layout).is_err() {
+            tracing::warn!("instance list: unexpected entry or already installed");
+            return;
+        }
+        // SAFETY: before title threads start; loader compares bytes again.
+        match unsafe {
+            winmac_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
+        } {
+            Ok(()) => {
+                println!("instance guard on (47,500-entry array; WINMAC_INSTANCE_LIST_GUARD=1)");
+                tracing::info!("instance list: bounded append guard installed");
+            }
+            Err(e) => tracing::warn!("instance list: detour failed: {e}"),
+        }
     }
 }
 

@@ -4,6 +4,9 @@
 # Any switch you set yourself before running this wins over the defaults below.
 [ -n "$1" ] || { echo "usage: $0 <the game's executable>" >&2; exit 2; }
 exe="$1"; shift
+# Log WinMac, macOS, and Mac hardware info up front so early failures (e.g. Wine/prewarm) still identify the host.
+_banner_dir=$(dirname "$0")
+[ -f "$_banner_dir/host-banner.sh" ] && sh "$_banner_dir/host-banner.sh" "$_banner_dir/../.." >&2 || true
 # A macOS path (/Users/...) becomes the Z: drive path Wine gives the same file.
 case "$exe" in /*) exe="Z:$(printf '%s' "$exe" | tr '/' '\\')" ;; esac
 # The BCPack tables file (WINMAC_BCPACK_TABLES, docs/tuning.md) the same way.
@@ -20,13 +23,14 @@ d WINEMSYNC 1
 export WINMAC_UPSCALER_MODE="${WINMAC_UPSCALER_MODE:-balanced}"
 # Read the native Metal lighting mode before applying the stand-in defaults.
 # RAYS=0 selects the stand-ins even with local tracing shaders installed.
-# RAYS=1 selects the bundled tracing sources in shaders/replace/rt.
-# RAYS=hybrid uses both builders and leaves one screen-probe pass in compute.
-# Only top-level or external replacements change the launcher's default.
+# RAYS=1 traces by the title's own ray programs, translated as Metal ray queries: no shader files are needed.
+# WINMAC_SHADERS_DIR=<folder> gives replacement shaders of your own (tools/macos/rays.sh).
+# RAYS=hybrid uses both builders and leaves one screen-probe pass in compute; it needs such a folder.
+# A folder given changes the launcher's default to RAYS=1.
 # RAYS=compute needs no tracing replacements (tools/macos/rays-compute.sh): the console's builder
 # and the title's own ray programs run as translated compute, with no Metal ray queries.
 rays_default=0
-if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; then
+if [ -n "${WINMAC_SHADERS_DIR:-}" ] || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; then
   rays_default=1
 fi
 if [ "${WINMAC_GPU:-}" = metal ]; then
@@ -34,16 +38,20 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     0)
       lighting="stand-in (RAYS=0)"
       if [ -z "${RAYS:-}" ]; then
-        lighting="stand-in (default). Use RAYS=1 for bundled hardware rays."
+        lighting="stand-in (default). Use RAYS=1 for hardware rays."
       fi ;;
     compute)
       . "$(dirname "$0")/rays-compute.sh"
       lighting="compute (RAYS=compute)" ;;
     *)
       . "$(dirname "$0")/rays.sh"
+      # With no replacement, the title's ray programs must trace by their translation.
       if [ -z "${WINMAC_SHADER_REPLACE:-}" ]; then
-        echo "play-main-mac.sh: hardware rays require tracing shaders. Use RAYS=compute or install the tracing pack." >&2
-        exit 1
+        case "${RAYS:-}/${WINMAC_RAY_QUERIES:-0}" in
+          hybrid/*|*/0)
+            echo "play-main-mac.sh: this lighting needs tracing shaders: give a folder with WINMAC_SHADERS_DIR=<folder>, or use RAYS=1 or RAYS=compute." >&2
+            exit 1 ;;
+        esac
       fi
       lighting="hardware"
       if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi ;;
@@ -72,7 +80,8 @@ d WINMAC_ASYNC_SUBMIT 1;          d WINMAC_ASYNC_PREWARM 1
 d WINMAC_ASYNC_HEAP_SYNC 1;       d WINMAC_ASYNC_SIGNALS 1
 d WINMAC_ASYNC_SETTLE_ALL 1;      d WINMAC_ALIAS_BUFFERS 1
 d WINMAC_CENSUS_FAST 1;           d WINMAC_CENSUS_BATCH 1
-d WINMAC_SHADER_OPT 64;           d WINMAC_AMBIENT_FLOOR 0.1
+d WINMAC_SHADER_OPT 64;           d WINMAC_AMBIENT_FLOOR 0.22
+d WINMAC_AMBIENT_SETTLE 800,12
 d WINMAC_PLACED_TWIN 1;           d WINMAC_AMBIENT_REFLECT_FLOOR 0.15
 d WINMAC_SKIP_PIPELINES '';      d WINMAC_HALVES_WHOLE_WAVE 1
 d WINMAC_ALPHA_LIGHT 0;          d WINMAC_RAY_SKIP activate,shadow
@@ -160,6 +169,15 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Entries of buffer views (constant, table and placed) are kept by record on each recording thread while no wrap
   # moves, in place of being made again for every use. 0 turns it off.
   d WINMAC_METAL_BUFFER_CACHE 1
+  # Route lookups and GPU page-table entries inside multi-wrap owned spans through the canonical owned MTLBuffer
+  # (WINMAC_METAL_CANONICAL_SPANS=1, #235, meant to fix close-up foliage and geometry popping in and out) is left
+  # off: with it, the water shows sharp black squares for a frame at a time (64x64 render pixels each, one 64 KiB
+  # page of a 16-byte format; at the first view of open water, swimming and on boats). 18 Dec 2026, M5 Pro 24 GB,
+  # standard settings, one switch per run: still there at Quality render size, with WINMAC_FSR4=0, with RAYS=0, with
+  # WINMAC_METAL_SERIAL_COMPUTE=1, with WINMAC_METAL_ALIAS_SHARE=0, and with every lazy step resident from the start;
+  # gone with WINMAC_METAL_LAZY_RESIDENCY=0 (no 32 MiB steps, so no multi-wrap spans) and gone with this off alone.
+  # =1 puts it back for testing.
+  # d WINMAC_METAL_CANONICAL_SPANS 1
   # Commit before meshlet culling reads the indirect group count. Waiting as well can
   # stop distant scenery blinking on M3 Max, but costs frame time on M5 Pro.
   # An explicit WINMAC_DRAIN_BEFORE (including empty) takes precedence.
@@ -184,7 +202,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_LAZY_RESIDENCY 1
   # Compute dispatches overlap until a direct dispatch changes the pipeline or the title's own barrier, and a single
   # uncounted indirect dispatch runs from the title's arguments with no clamp ahead of it (5 ms less GPU time a frame).
-  # 0 turns each off; WINMAC_METAL_SERIAL_COMPUTE=1 is the old order (`pipeline` showed wrong exposure, 0 a white screen).
+  # 0 turns each off; WINMAC_METAL_SERIAL_COMPUTE=1 is the old order (`pipeline` showed wrong exposure, 0 a white screen
+  # without WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90 after the exposure histogram clear).
   # With it WINMAC_METAL_CONCURRENT_RUN has nothing to do.
   d WINMAC_METAL_SERIAL_COMPUTE direct
   d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 1
@@ -221,6 +240,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # winmac.sh does; unsigned it falls back to MetalFX spatial. 0 gives the title's own upscaler back; spatial and
   # bilinear are the others.
   d WINMAC_FIDELITYFX_METALFX temporal
+  # Let MetalFX compute per-frame exposure from the HDR scene so bright noon skies do not clip and daytime shade keeps
+  # its contrast (safe now that ambient_keep and ambient_hold sanitize outlier radiance spikes). 0 restores fixed 1.0.
+  d WINMAC_METALFX_AUTO_EXPOSURE 1
   # MetalFX frame interpolation: a frame made between every two the title presents, from the temporal upscale's depth and
   # motion vectors (macOS 26 or later; needs WINMAC_FIDELITYFX_METALFX=temporal). A fast pan shows streaks at the edge of
   # made frames, and the real frame is shown half a frame later. 0 turns it off.
@@ -251,7 +273,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # makes the in-between frame from motion and keeps the HUD: the bridge takes it on Apple family 10 GPUs only and
   # uses MetalFX interpolation elsewhere. Edge repairs depth and motion boundaries while projection falls back to
   # MetalFX in fast motion (it needs the guard above). 0 turns each off.
-  d WINMAC_METALFX_FG_SPACING 1
+  # Spacing is on by default only on Apple family 10, where it was measured with projection. On an M4 Max (family 9,
+  # MetalFX interpolation, #250) it held pacing at 50 ms / 20 fps for a whole session with 34.9 ms frames otherwise;
+  # other GPUs keep it off unless WINMAC_METALFX_FG_SPACING=1 is set.
+  fg_family=$("$(dirname "$0")/../../target/metal/gpu-family" 2> /dev/null) || fg_family=0
+  if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
   d WINMAC_METALFX_FG_PROJECT 1
   d WINMAC_METALFX_FG_EDGE 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
