@@ -908,7 +908,7 @@ impl MetalPhysicalHeap {
         let Some(m) = crate::metal::metal() else {
             return false;
         };
-        let (ok, _kr, _out) = unsafe {
+        let (ok, kr, out) = unsafe {
             m.vm_remap(
                 at as u64,
                 (self.address + offset) as u64,
@@ -916,6 +916,17 @@ impl MetalPhysicalHeap {
                 mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
             )
         };
+        if !ok {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                src = format_args!("{:#x}", self.address + offset),
+                offset,
+                len,
+                kr,
+                out = format_args!("{out:#x}"),
+                "MetalPhysicalHeap::alias_view vm_remap failed"
+            );
+        }
         ok
     }
 }
@@ -948,9 +959,12 @@ impl Drop for MetalPhysicalHeap {
 pub fn metal_physical_heaps() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = crate::metal::on() && crate::watch::wine_darwin() && crate::metal::metal().is_some();
+        let disabled = std::env::var_os("WINMAC_METAL_PHYSICAL_HEAPS").is_some_and(|v| v == "0");
+        let on = !disabled && crate::metal::on() && crate::watch::wine_darwin() && crate::metal::metal().is_some();
         if on {
             tracing::info!("Metal physical-section heaps enabled (mach_vm_remap onto shared MTLBuffers)");
+        } else if disabled {
+            tracing::info!("Metal physical-section heaps disabled (WINMAC_METAL_PHYSICAL_HEAPS=0)");
         }
         on
     })
