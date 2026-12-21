@@ -39,7 +39,47 @@ mod weather;
 #[cfg(windows)]
 #[used]
 #[unsafe(link_section = ".drectve")]
-static WINMAC_EXTERNAL_OVERLAY_EXPORT: [u8; 40] = *b" /EXPORT:winmac_external_overlay_submit ";
+static WINMAC_EXTERNAL_OVERLAY_EXPORT: [u8; 179] = *b" /EXPORT:winmac_external_overlay_submit /EXPORT:winmac_overlay_register /EXPORT:winmac_overlay_create_texture /EXPORT:winmac_overlay_destroy_texture /EXPORT:winmac_overlay_submit ";
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_register(
+    cb: Option<winmac_gpu::overlay::external::WmTickFn>,
+    user: *mut std::ffi::c_void,
+) -> i32 {
+    winmac_gpu::overlay::external::wm_register(cb, user)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_create_texture(w: u32, h: u32, rgba: *const u8) -> u64 {
+    // SAFETY: forwarded from loaded plugin; `wm_create_texture` validates pointer and dimensions.
+    unsafe { winmac_gpu::overlay::external::wm_create_texture(w, h, rgba) }
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_destroy_texture(id: u64) {
+    winmac_gpu::overlay::external::wm_destroy_texture(id);
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_submit(
+    dw: f32,
+    dh: f32,
+    verts: *const winmac_gpu::overlay::external::WmVert,
+    vert_count: u32,
+    indices: *const u16,
+    idx_count: u32,
+    cmds: *const winmac_gpu::overlay::external::WmCmd,
+    cmd_count: u32,
+) {
+    // SAFETY: forwarded from loaded plugin; `wm_submit` validates pointers and counts.
+    unsafe {
+        winmac_gpu::overlay::external::wm_submit(dw, dh, verts, vert_count, indices, idx_count, cmds, cmd_count)
+    };
+}
 
 #[cfg(windows)]
 #[unsafe(no_mangle)]

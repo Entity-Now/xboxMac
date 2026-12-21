@@ -715,4 +715,132 @@ pub mod external {
             picture: Some((st.w, st.h, st.pixels.clone())),
         })
     }
+
+    // ---- Official ViceHook v0.28+ `winmac_overlay_*` ABI layered on slot 3 ----
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct WmVert {
+        pub x: f32,
+        pub y: f32,
+        pub u: f32,
+        pub v: f32,
+        pub rgba: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct WmCmd {
+        pub x1: f32,
+        pub y1: f32,
+        pub x2: f32,
+        pub y2: f32,
+        pub texture: u64,
+        pub elems: u32,
+        pub idx_offset: u32,
+        pub vtx_offset: i32,
+        pub pad: u32,
+    }
+
+    pub type WmTickFn = extern "C" fn(user: *mut std::ffi::c_void, hwnd: *mut std::ffi::c_void, w: u32, h: u32);
+
+    struct WmCallback {
+        cb: WmTickFn,
+        user: usize,
+    }
+
+    struct WmState {
+        next_tex: u64,
+        textures: Vec<(u64, u32, u32, Vec<u8>)>,
+        tick: Option<WmCallback>,
+    }
+
+    static WM_STATE: Mutex<WmState> = Mutex::new(WmState {
+        next_tex: 1,
+        textures: Vec::new(),
+        tick: None,
+    });
+
+    pub fn wm_register(cb: Option<WmTickFn>, user: *mut std::ffi::c_void) -> i32 {
+        let mut st = WM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.tick = cb.map(|f| WmCallback { cb: f, user: user as usize });
+        if crate::metal::on() { 1 } else { 0 }
+    }
+
+    pub(crate) fn tick(w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let cb = {
+            let st = WM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.tick.as_ref().map(|c| (c.cb, c.user))
+        };
+        if let Some((f, user)) = cb {
+            f(user as *mut std::ffi::c_void, std::ptr::null_mut(), w, h);
+        }
+    }
+
+    /// Upload straight RGBA8 pixels, storing them as premultiplied BGRA8 for slot 3.
+    pub unsafe fn wm_create_texture(w: u32, h: u32, rgba: *const u8) -> u64 {
+        if w == 0 || h == 0 || rgba.is_null() {
+            return 0;
+        }
+        let count = match (w as usize).checked_mul(h as usize) {
+            Some(n) if n <= 16_777_216 => n,
+            _ => return 0,
+        };
+        let src = unsafe { std::slice::from_raw_parts(rgba, count * 4) };
+        let mut bgra = vec![0u8; count * 4];
+        for i in 0..count {
+            let r = u32::from(src[i * 4]);
+            let g = u32::from(src[i * 4 + 1]);
+            let b = u32::from(src[i * 4 + 2]);
+            let a = u32::from(src[i * 4 + 3]);
+            bgra[i * 4] = ((b * a + 127) / 255) as u8;
+            bgra[i * 4 + 1] = ((g * a + 127) / 255) as u8;
+            bgra[i * 4 + 2] = ((r * a + 127) / 255) as u8;
+            bgra[i * 4 + 3] = a as u8;
+        }
+        let mut st = WM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let id = st.next_tex;
+        st.next_tex = st.next_tex.wrapping_add(1).max(1);
+        st.textures.push((id, w, h, bgra));
+        id
+    }
+
+    pub fn wm_destroy_texture(id: u64) {
+        if id == 0 {
+            return;
+        }
+        let mut st = WM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.textures.retain(|t| t.0 != id);
+    }
+
+    pub unsafe fn wm_submit(
+        dw: f32,
+        dh: f32,
+        verts: *const WmVert,
+        vert_count: u32,
+        _indices: *const u16,
+        _idx_count: u32,
+        cmds: *const WmCmd,
+        cmd_count: u32,
+    ) {
+        if cmd_count == 0 || cmds.is_null() || verts.is_null() || vert_count < 4 || dw <= 0.0 || dh <= 0.0 {
+            unsafe { submit(0, 0, 0, 0, 0, 0, 0, std::ptr::null()) };
+            return;
+        }
+        let cmd = unsafe { *cmds };
+        let vs = unsafe { std::slice::from_raw_parts(verts, vert_count as usize) };
+        let x0 = vs[0].x.round() as i32;
+        let y0 = vs[0].y.round() as i32;
+        let tex_data = {
+            let st = WM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.textures.iter().find(|t| t.0 == cmd.texture).map(|t| (t.1, t.2, t.3.clone()))
+        };
+        if let Some((tw, th, bgra)) = tex_data {
+            unsafe { submit(dw as u32, dh as u32, x0, y0, tw, th, tw * 4, bgra.as_ptr()) };
+        } else {
+            unsafe { submit(0, 0, 0, 0, 0, 0, 0, std::ptr::null()) };
+        }
+    }
 }

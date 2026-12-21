@@ -982,6 +982,7 @@ impl Metal {
             // returns, and the bridge copies them into its texture.
             unsafe { self.bridge.call(Call::Panel, &mut args) };
         }
+        crate::overlay::external::tick(size.0 as u32, size.1 as u32);
         if let Some(ext) = crate::overlay::external::take_change() {
             let mut args = match &ext.picture {
                 Some((width, height, pixels)) => PanelArgs {
